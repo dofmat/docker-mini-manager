@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build release assets
+        run: |
+          mkdir -p dist
+
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/docker-log-viwer.exe .
+          cd dist
+          zip -j docker-log-viwer-windows-amd64.zip docker-log-viwer.exe
+          rm -f docker-log-viwer.exe
+          cd ..
+
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/docker-log-viwer .
+          cd dist
+          tar -czf docker-log-viwer-linux-amd64.tar.gz docker-log-viwer
+          rm -f docker-log-viwer
+          cd ..
+
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o dist/docker-log-viwer .
+          cd dist
+          tar -czf docker-log-viwer-darwin-arm64.tar.gz docker-log-viwer
+          rm -f docker-log-viwer
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
