@@ -50,13 +50,14 @@ const (
 )
 
 type pane struct {
-	container  Container
-	lines      []string
-	ch         <-chan string
-	stop       func()
-	status     paneStatus
-	statusText string
-	reattempts int
+	container   Container
+	lines       []string
+	ch          <-chan string
+	stop        func()
+	status      paneStatus
+	statusText  string
+	reattempts  int
+	stateChecks int
 }
 
 func (p *pane) name() string { return p.container.Name }
@@ -117,8 +118,11 @@ func reattachCmd(name string, delay time.Duration) tea.Cmd {
 	}
 }
 
-func containerStateCmd(name string) tea.Cmd {
+func containerStateCmd(name string, delay time.Duration) tea.Cmd {
 	return func() tea.Msg {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		running, err := isContainerRunning(name)
 		return containerStateMsg{name: name, running: running, err: err}
 	}
@@ -164,6 +168,16 @@ func (m *viewerModel) appendLine(p *pane, l string) {
 	}
 }
 
+func (m viewerModel) gridDimensions() (int, int) {
+	n := len(m.panes)
+	if n == 0 {
+		return 0, 0
+	}
+	cols := minInt(2, n)
+	rows := (n + cols - 1) / cols
+	return cols, rows
+}
+
 func (m viewerModel) Update(msg tea.Msg) (viewerModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -177,13 +191,41 @@ func (m viewerModel) Update(msg tea.Msg) (viewerModel, tea.Cmd) {
 		case "esc", "b":
 			m.stopAll()
 			return m, func() tea.Msg { return backToSelectorMsg{} }
-		case "tab", "down", "j":
+		case "tab":
 			if len(m.panes) > 0 {
 				m.focused = (m.focused + 1) % len(m.panes)
 			}
-		case "shift+tab", "up", "k":
+		case "shift+tab":
 			if len(m.panes) > 0 {
 				m.focused = (m.focused - 1 + len(m.panes)) % len(m.panes)
+			}
+		case "left", "h":
+			if len(m.panes) > 0 {
+				cols, _ := m.gridDimensions()
+				if cols > 0 && m.focused%cols > 0 {
+					m.focused--
+				}
+			}
+		case "right", "l":
+			if len(m.panes) > 0 {
+				cols, _ := m.gridDimensions()
+				if cols > 0 && m.focused+1 < len(m.panes) && m.focused%cols < cols-1 {
+					m.focused++
+				}
+			}
+		case "up", "k":
+			if len(m.panes) > 0 {
+				cols, _ := m.gridDimensions()
+				if cols > 0 && m.focused-cols >= 0 {
+					m.focused -= cols
+				}
+			}
+		case "down", "j":
+			if len(m.panes) > 0 {
+				cols, _ := m.gridDimensions()
+				if cols > 0 && m.focused+cols < len(m.panes) {
+					m.focused += cols
+				}
 			}
 		case "r":
 			if m.focused >= 0 && m.focused < len(m.panes) {
@@ -207,8 +249,9 @@ func (m viewerModel) Update(msg tea.Msg) (viewerModel, tea.Cmd) {
 			return m, nil
 		}
 		p.ch = nil
+		p.stateChecks = 0
 		p.statusText = "stream closed"
-		return m, containerStateCmd(msg.name)
+		return m, containerStateCmd(msg.name, 0)
 
 	case containerStateMsg:
 		p := m.findPane(msg.name)
@@ -222,11 +265,21 @@ func (m viewerModel) Update(msg tea.Msg) (viewerModel, tea.Cmd) {
 			return m, nil
 		}
 		if !msg.running {
+			p.stateChecks++
+			if p.stateChecks <= 20 {
+				if p.stateChecks == 1 {
+					m.appendLine(p, dimMarker("--- waiting for container to start ---"))
+				}
+				p.status = statusReattaching
+				p.statusText = fmt.Sprintf("waiting for container to start... (%d)", p.stateChecks)
+				return m, containerStateCmd(msg.name, 500*time.Millisecond)
+			}
 			p.status = statusError
 			p.statusText = "container stopped"
 			m.appendLine(p, dimMarker("--- container stopped ---"))
 			return m, nil
 		}
+		p.stateChecks = 0
 		p.status = statusReattaching
 		p.statusText = "stream closed, reattaching..."
 		m.appendLine(p, dimMarker("--- stream closed, reattaching ---"))
@@ -246,6 +299,7 @@ func (m viewerModel) Update(msg tea.Msg) (viewerModel, tea.Cmd) {
 		p.status = statusStreaming
 		p.statusText = ""
 		p.reattempts = 0
+		p.stateChecks = 0
 		m.appendLine(p, dimMarker("--- reattached ---"))
 		return m, waitLine(msg.name, msg.ch)
 
@@ -286,21 +340,23 @@ func (m viewerModel) Update(msg tea.Msg) (viewerModel, tea.Cmd) {
 var (
 	paneBorderStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("63"))
+			BorderForeground(monokaiPanel).
+			Foreground(monokaiFg)
 	paneFocusedBorderStyle = lipgloss.NewStyle().
 				Border(lipgloss.RoundedBorder()).
-				BorderForeground(lipgloss.Color("212"))
+				BorderForeground(monokaiPurple).
+				Foreground(monokaiFg)
 	paneTitleStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("212"))
+			Foreground(monokaiYellow)
 	paneStatusStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("214")).
+			Foreground(monokaiOrange).
 			Italic(true)
 	dimLineStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("240")).
+			Foreground(monokaiComment).
 			Italic(true)
 	helpStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("240"))
+			Foreground(monokaiComment)
 )
 
 func dimMarker(s string) string { return dimLineStyle.Render(s) }
@@ -311,33 +367,37 @@ func (m viewerModel) View() string {
 	}
 	helpH := 1
 	paneArea := m.height - helpH
-	if paneArea < len(m.panes)*3 {
-		paneArea = len(m.panes) * 3
+	if paneArea < 3 {
+		paneArea = 3
 	}
-	n := len(m.panes)
-	base := paneArea / n
-	if base < 3 {
-		base = 3
+	cols, rows := m.gridDimensions()
+	if cols == 0 || rows == 0 {
+		return ""
 	}
-	sections := make([]string, 0, n+1)
-	used := 0
-	for i, p := range m.panes {
-		h := base
-		if i == n-1 {
-			h = paneArea - used
+	rowHeights := splitDimension(paneArea, rows, 3)
+	sections := make([]string, 0, rows+1)
+	for row := 0; row < rows; row++ {
+		rowStart := row * cols
+		rowCount := minInt(cols, len(m.panes)-rowStart)
+		colWidths := splitDimension(m.width, rowCount, 1)
+		cells := make([]string, 0, rowCount)
+		for col := 0; col < cols; col++ {
+			idx := rowStart + col
+			if idx >= len(m.panes) {
+				break
+			}
+			cells = append(cells, renderPane(m.panes[idx], colWidths[col], rowHeights[row], idx == m.focused))
 		}
-		if h < 3 {
-			h = 3
+		if len(cells) > 0 {
+			sections = append(sections, lipgloss.JoinHorizontal(lipgloss.Top, cells...))
 		}
-		used += h
-		sections = append(sections, renderPane(p, m.width, h, i == m.focused))
 	}
 	sections = append(sections, helpStyle.Render(m.helpLine()))
 	return lipgloss.JoinVertical(lipgloss.Left, sections...)
 }
 
 func (m viewerModel) helpLine() string {
-	return "tab/↑↓ focus · r restart focused · b back · q quit"
+	return "tab cycle · arrows/hjkl move tile focus · r restart focused · b back · q quit"
 }
 
 func renderPane(p *pane, w, h int, focused bool) string {
@@ -405,4 +465,37 @@ func truncate(s string, w int) string {
 		return s[:w]
 	}
 	return s
+}
+
+func splitDimension(total, parts, minSize int) []int {
+	if parts <= 0 {
+		return nil
+	}
+	dims := make([]int, parts)
+	base := total / parts
+	extra := total % parts
+	for i := range dims {
+		dims[i] = base
+		if i < extra {
+			dims[i]++
+		}
+		if dims[i] < minSize {
+			dims[i] = minSize
+		}
+	}
+	return dims
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

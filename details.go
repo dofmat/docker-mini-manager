@@ -121,12 +121,19 @@ func (m detailsModel) Update(msg tea.Msg) (detailsModel, tea.Cmd) {
 	return m, nil
 }
 
-var detailsHelpStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+var detailsHelpStyle = lipgloss.NewStyle().Foreground(monokaiComment)
 
 func (m detailsModel) View() string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render("Container Inspect") + "\n")
-	b.WriteString(dimStyle.Render(m.container.Name+"  "+shortID(m.container.ID)+"  "+m.container.Image) + "\n")
+	meta := m.container.Name + "  " + shortID(m.container.ID) + "  " + m.container.Image
+	if m.container.WritableSizeText != "" {
+		meta += "  " + m.container.WritableSizeText + " rw"
+	}
+	if m.container.VirtualSizeText != "" {
+		meta += "  " + m.container.VirtualSizeText + " virtual"
+	}
+	b.WriteString(dimStyle.Render(meta) + "\n")
 	b.WriteString(detailsHelpStyle.Render("↑/↓ or j/k scroll · pgup/pgdn jump · b/esc back · q quit") + "\n\n")
 
 	if m.loading {

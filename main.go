@@ -8,6 +8,11 @@ import (
 )
 
 func main() {
+	if err := ensureDockerReady(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to start docker: %v\n", err)
+		os.Exit(1)
+	}
+
 	containers, err := listContainers()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to list containers: %v\n", err)

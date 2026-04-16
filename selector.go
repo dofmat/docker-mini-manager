@@ -11,6 +11,7 @@ import (
 type inventoryLoadedMsg struct {
 	containers []Container
 	groups     []ComposeGroup
+	usage      dockerDiskUsage
 	err        error
 }
 
@@ -32,9 +33,10 @@ type containerRunningMsg struct {
 	err       error
 }
 
-type execDoneMsg struct {
-	name string
-	err  error
+type shellOpenedMsg struct {
+	container Container
+	shell     string
+	err       error
 }
 
 type selectorRowKind int
@@ -54,6 +56,7 @@ type selectorRow struct {
 type selectorAction struct {
 	logs    []Container
 	details *Container
+	tools   bool
 }
 
 type selectorModel struct {
@@ -67,19 +70,43 @@ type selectorModel struct {
 	filter     string
 	filtering  bool
 	status     string
+	usage      dockerDiskUsage
 	width      int
 	height     int
 }
 
 func newSelector(cs []Container) selectorModel {
+	state, _ := loadSelectorState()
+	collapsed := state.CollapsedGroups
+	if collapsed == nil {
+		collapsed = make(map[string]bool)
+	}
+
 	m := selectorModel{
 		containers: cs,
 		groups:     listComposeGroups(cs),
 		selected:   make(map[string]bool),
-		collapsed:  make(map[string]bool),
+		collapsed:  collapsed,
 	}
+	m.ensureGroupCollapseDefaults()
 	m.rebuildRows()
 	return m
+}
+
+func (m *selectorModel) ensureGroupCollapseDefaults() {
+	for _, group := range m.groups {
+		if _, ok := m.collapsed[group.Name]; !ok {
+			m.collapsed[group.Name] = true
+		}
+	}
+}
+
+func (m selectorModel) saveCollapsedState() error {
+	copy := make(map[string]bool, len(m.collapsed))
+	for name, collapsed := range m.collapsed {
+		copy[name] = collapsed
+	}
+	return saveSelectorState(selectorState{CollapsedGroups: copy})
 }
 
 func (m selectorModel) Init() tea.Cmd { return nil }
@@ -90,7 +117,11 @@ func loadInventoryCmd() tea.Cmd {
 		if err != nil {
 			return inventoryLoadedMsg{err: err}
 		}
-		return inventoryLoadedMsg{containers: containers, groups: listComposeGroups(containers)}
+		usage, err := dockerSystemUsage()
+		if err != nil {
+			return inventoryLoadedMsg{err: err}
+		}
+		return inventoryLoadedMsg{containers: containers, groups: listComposeGroups(containers), usage: usage}
 	}
 }
 
@@ -137,16 +168,11 @@ func containerRunningCmd(name string) tea.Cmd {
 	}
 }
 
-func execContainerCmd(name string) tea.Cmd {
-	cmd, _, err := execContainerShellProcess(name)
-	if err != nil {
-		return func() tea.Msg {
-			return execDoneMsg{name: name, err: err}
-		}
+func openShellCmd(c Container) tea.Cmd {
+	return func() tea.Msg {
+		shell, err := openExternalShell(c.Name)
+		return shellOpenedMsg{container: c, shell: shell, err: err}
 	}
-	return tea.ExecProcess(cmd, func(err error) tea.Msg {
-		return execDoneMsg{name: name, err: err}
-	})
 }
 
 func (m *selectorModel) rebuildRows() {
@@ -185,20 +211,12 @@ func (m *selectorModel) rebuildRows() {
 		}
 	}
 	if len(standalone) > 0 {
-		filtered := make([]Container, 0, len(standalone))
-		for _, c := range standalone {
-			if m.matchesContainer(&c) || m.matchesGroup("ungrouped") {
-				filtered = append(filtered, c)
+		for i := range standalone {
+			container := standalone[i]
+			if !m.matchesContainer(&container) {
+				continue
 			}
-		}
-		if len(filtered) > 0 {
-			rows = append(rows, selectorRow{kind: rowGroup, groupName: "ungrouped"})
-			if !m.collapsed["ungrouped"] {
-				for i := range filtered {
-					container := filtered[i]
-					rows = append(rows, selectorRow{kind: rowContainer, groupName: "ungrouped", container: &container})
-				}
-			}
+			rows = append(rows, selectorRow{kind: rowContainer, container: &container})
 		}
 	}
 
@@ -275,9 +293,6 @@ func (m selectorModel) focusedGroup() *ComposeGroup {
 	if row == nil || row.kind != rowGroup {
 		return nil
 	}
-	if row.groupName == "ungrouped" {
-		return nil
-	}
 	for i := range m.groups {
 		if m.groups[i].Name == row.groupName {
 			return &m.groups[i]
@@ -332,14 +347,6 @@ func (m selectorModel) chosenContainers() []Container {
 		return []Container{*row.container}
 	}
 	if row.kind == rowGroup {
-		if row.groupName == "ungrouped" {
-			for _, c := range m.containers {
-				if c.Project == "" {
-					chosen = append(chosen, c)
-				}
-			}
-			return chosen
-		}
 		for _, c := range m.containers {
 			if c.Project == row.groupName {
 				chosen = append(chosen, c)
@@ -388,17 +395,14 @@ func (m *selectorModel) toggleFocusedCollapse() {
 	} else {
 		m.status = "expanded " + row.groupName
 	}
+	if err := m.saveCollapsedState(); err != nil {
+		m.status += " (state not saved)"
+	}
 }
 
 func (m selectorModel) groupContainers(groupName string) []Container {
 	var containers []Container
 	for _, c := range m.containers {
-		if groupName == "ungrouped" {
-			if c.Project == "" {
-				containers = append(containers, c)
-			}
-			continue
-		}
 		if c.Project == groupName {
 			containers = append(containers, c)
 		}
@@ -420,12 +424,14 @@ func (m selectorModel) Update(msg tea.Msg) (selectorModel, tea.Cmd, selectorActi
 		selected := m.selected
 		m.containers = msg.containers
 		m.groups = msg.groups
+		m.usage = msg.usage
 		m.selected = make(map[string]bool)
 		for _, c := range m.containers {
 			if selected[c.Name] {
 				m.selected[c.Name] = true
 			}
 		}
+		m.ensureGroupCollapseDefaults()
 		m.rebuildRows()
 		m.status = fmt.Sprintf("inventory refreshed: %d containers, %d projects", len(m.containers), len(m.groups))
 
@@ -461,13 +467,13 @@ func (m selectorModel) Update(msg tea.Msg) (selectorModel, tea.Cmd, selectorActi
 		m.status = fmt.Sprintf("container %s is not running; use enter for static logs or start it first", msg.container.Name)
 		return m, nil, selectorAction{}
 
-	case execDoneMsg:
+	case shellOpenedMsg:
 		if msg.err != nil {
-			m.status = fmt.Sprintf("exec %s failed: %v", msg.name, msg.err)
+			m.status = fmt.Sprintf("shell open failed for %s: %v", msg.container.Name, msg.err)
 			return m, nil, selectorAction{}
 		}
-		m.status = "exec session closed: " + msg.name
-		return m, loadInventoryCmd(), selectorAction{}
+		m.status = fmt.Sprintf("opened %s shell for %s in a new window", msg.shell, msg.container.Name)
+		return m, nil, selectorAction{}
 
 	case tea.KeyMsg:
 		if m.filtering {
@@ -594,8 +600,8 @@ func (m selectorModel) Update(msg tea.Msg) (selectorModel, tea.Cmd, selectorActi
 						m.status = "container is not running: " + c.Name
 						return m, nil, selectorAction{}
 					}
-					m.status = "opening shell in " + c.Name + "..."
-					return m, execContainerCmd(c.Name), selectorAction{}
+					m.status = "opening shell in a new window for " + c.Name + "..."
+					return m, openShellCmd(*c), selectorAction{}
 				}
 			case "s":
 				if c := m.focusedContainer(); c != nil {
@@ -629,6 +635,9 @@ func (m selectorModel) Update(msg tea.Msg) (selectorModel, tea.Cmd, selectorActi
 					m.status = "starting project " + g.Name + "..."
 					return m, startGroupCmd(g.Name), selectorAction{}
 				}
+			case "u":
+				m.status = "opening utilities..."
+				return m, nil, selectorAction{tools: true}
 			case "z":
 				m.toggleFocusedCollapse()
 			}
@@ -638,14 +647,14 @@ func (m selectorModel) Update(msg tea.Msg) (selectorModel, tea.Cmd, selectorActi
 }
 
 var (
-	titleStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
-	groupStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
-	cursorStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Bold(true)
-	dimStyle          = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
-	checkedFg         = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
-	runningStateStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
-	stoppedStateStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	errorStateStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	titleStyle        = lipgloss.NewStyle().Bold(true).Foreground(monokaiPurple)
+	groupStyle        = lipgloss.NewStyle().Bold(true).Foreground(monokaiBlue)
+	cursorStyle       = lipgloss.NewStyle().Foreground(monokaiYellow).Bold(true)
+	dimStyle          = lipgloss.NewStyle().Foreground(monokaiComment)
+	checkedFg         = lipgloss.NewStyle().Foreground(monokaiGreen)
+	runningStateStyle = lipgloss.NewStyle().Foreground(monokaiGreen)
+	stoppedStateStyle = lipgloss.NewStyle().Foreground(monokaiOrange)
+	errorStateStyle   = lipgloss.NewStyle().Foreground(monokaiRed)
 )
 
 func (m selectorModel) View() string {
@@ -658,6 +667,9 @@ func (m selectorModel) View() string {
 			prefix = "filter*"
 		}
 		b.WriteString(dimStyle.Render(prefix+": "+m.filter) + "\n")
+	}
+	if summary := m.diskUsageSummary(); summary != "" {
+		b.WriteString(dimStyle.Render(summary) + "\n")
 	}
 
 	if len(m.rows) == 0 {
@@ -682,12 +694,7 @@ func (m selectorModel) View() string {
 				if m.collapsed[row.groupName] {
 					collapseMark = "[+]"
 				}
-				label := row.groupName
-				if row.group != nil {
-					label = fmt.Sprintf("%s  %d/%d running", row.group.Name, row.group.Running, row.group.Total)
-				} else {
-					label = "ungrouped"
-				}
+				label := fmt.Sprintf("%s  %d/%d running  %s rw", row.group.Name, row.group.Running, row.group.Total, row.group.WritableSizeText)
 				line = fmt.Sprintf("%s%s %s %s", cursor, selected, collapseMark, groupStyle.Render(label))
 			} else {
 				check := "[ ]"
@@ -695,14 +702,23 @@ func (m selectorModel) View() string {
 					check = checkedFg.Render("[x]")
 				}
 				if row.container != nil {
+					ports := ""
+					if row.container.State == "running" && row.container.Ports != "" {
+						ports = compactPortMapping(row.container.Ports)
+						if ports != "" {
+							ports = "  " + dimStyle.Render(ports)
+						}
+					}
 					line = fmt.Sprintf(
-						"%s  %s %s  %s  %s  %s",
+						"%s  %s %s  %s  %s  %s  %s%s",
 						cursor,
 						check,
 						row.container.Name,
 						renderState(row.container.State),
 						dimStyle.Render(shortID(row.container.ID)),
+						dimStyle.Render(row.container.WritableSizeText+" rw"),
 						dimStyle.Render(row.container.Status),
+						ports,
 					)
 				}
 			}
@@ -724,7 +740,21 @@ func (m selectorModel) View() string {
 }
 
 func (m selectorModel) helpLine() string {
-	return "↑/↓ or j/k move · pgup/pgdn scroll · space/x select · enter logs · i inspect · e exec · s/t/r container or project · z collapse · / filter · ctrl+r refresh · q quit"
+	return "↑/↓ or j/k move · pgup/pgdn scroll · space/x select · enter logs · i inspect · e shell window · u utilities · s/t/r container or project · z collapse · / filter · ctrl+r refresh · q quit"
+}
+
+func (m selectorModel) diskUsageSummary() string {
+	parts := make([]string, 0, 3)
+	if m.usage.ContainersSizeText != "" {
+		parts = append(parts, "containers "+m.usage.ContainersSizeText)
+	}
+	if m.usage.VolumesSizeText != "" {
+		parts = append(parts, "volumes "+m.usage.VolumesSizeText)
+	}
+	if m.usage.BuildCacheSizeText != "" {
+		parts = append(parts, "build cache "+m.usage.BuildCacheSizeText)
+	}
+	return strings.Join(parts, "  ·  ")
 }
 
 func (m selectorModel) selectionStatus() string {
@@ -756,6 +786,53 @@ func renderState(state string) string {
 	default:
 		return errorStateStyle.Render(state)
 	}
+}
+
+func compactPortMapping(ports string) string {
+	parts := strings.Split(ports, ",")
+	compact := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" || !strings.Contains(part, "->") {
+			continue
+		}
+
+		host, container, ok := strings.Cut(part, "->")
+		if !ok {
+			continue
+		}
+		hostPort := portLabel(host)
+		containerPort := portLabel(container)
+		if hostPort == "" || containerPort == "" {
+			continue
+		}
+
+		label := hostPort + "->" + containerPort
+		if seen[label] {
+			continue
+		}
+		seen[label] = true
+		compact = append(compact, label)
+	}
+	return strings.Join(compact, ", ")
+}
+
+func portLabel(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if idx := strings.Index(value, "/"); idx >= 0 {
+		value = value[:idx]
+	}
+	if idx := strings.LastIndex(value, "]:"); idx >= 0 {
+		return value[idx+2:]
+	}
+	if idx := strings.LastIndex(value, ":"); idx >= 0 {
+		return value[idx+1:]
+	}
+	return value
 }
 
 func groupSelectionMark(containers []Container, selected map[string]bool) string {
